@@ -1,0 +1,58 @@
+name: Reblog Bot
+
+# Start it from the Actions tab (or the GitHub app): Reblog Bot → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      post_url:
+        description: "Link to the post"
+        required: true
+      count:
+        description: "How many reblogs"
+        required: true
+        default: "5"
+      every_minutes:
+        description: "Every how many minutes (60 = every hour)"
+        required: true
+        default: "5"
+      start_in_minutes:
+        description: "Wait before the first reblog, in minutes (0 = right away)"
+        default: "0"
+      blog:
+        description: "Blog to reblog onto (leave empty for the bot account's main blog)"
+        default: ""
+      tags:
+        description: "Tags, separated by commas (optional)"
+        default: ""
+      comment:
+        description: "Comment added to each reblog (optional)"
+        default: ""
+
+permissions:
+  actions: write     # lets a long schedule start its own next stretch
+  contents: read
+
+jobs:
+  reblog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tumblr-reblog-bot
+      - name: Reblog
+        run: python3 tumblr-reblog-bot/cloud_run.py
+        env:
+          TUMBLR_CONSUMER_KEY: ${{ secrets.TUMBLR_CONSUMER_KEY }}
+          TUMBLR_CONSUMER_SECRET: ${{ secrets.TUMBLR_CONSUMER_SECRET }}
+          TUMBLR_OAUTH_TOKEN: ${{ secrets.TUMBLR_OAUTH_TOKEN }}
+          TUMBLR_OAUTH_TOKEN_SECRET: ${{ secrets.TUMBLR_OAUTH_TOKEN_SECRET }}
+          GITHUB_TOKEN: ${{ github.token }}
+          WORKFLOW_FILE: reblog.yml
+          INPUT_POST_URL: ${{ inputs.post_url }}
+          INPUT_COUNT: ${{ inputs.count }}
+          INPUT_EVERY_MINUTES: ${{ inputs.every_minutes }}
+          INPUT_START_IN_MINUTES: ${{ inputs.start_in_minutes }}
+          INPUT_BLOG: ${{ inputs.blog }}
+          INPUT_TAGS: ${{ inputs.tags }}
+          INPUT_COMMENT: ${{ inputs.comment }}
