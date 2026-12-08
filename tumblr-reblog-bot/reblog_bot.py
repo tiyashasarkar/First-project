@@ -19,7 +19,10 @@ import os
 import re
 import secrets
 import signal
+import ssl
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -78,11 +81,38 @@ class TumblrError(Exception):
         self.retry_after = retry_after
 
 
+_SSL_CTX = None
+
+
+def _ssl_context():
+    """Default certificates, falling back to the macOS system ones.
+
+    Python installed from python.org on a Mac ships without certificates until
+    'Install Certificates.command' is run, which non-technical users never do.
+    """
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        ctx = ssl.create_default_context()
+        if sys.platform == "darwin" and not ctx.cert_store_stats().get("x509_ca"):
+            try:
+                pem = subprocess.run(
+                    ["/usr/bin/security", "find-certificate", "-a", "-p",
+                     "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                    capture_output=True, text=True, timeout=30).stdout
+                if pem:
+                    ctx.load_verify_locations(cadata=pem)
+            except (OSError, subprocess.SubprocessError, ssl.SSLError):
+                pass
+        _SSL_CTX = ctx
+    return _SSL_CTX
+
+
 def _http(method, url, headers=None, body=None, timeout=30):
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     req.add_header("User-Agent", "personal-reblog-bot/1.0")
+    ctx = _ssl_context() if url.startswith("https:") else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         text = e.read().decode("utf-8", "replace")
@@ -128,7 +158,7 @@ class Tumblr:
         resp = self._call("GET", f"/blog/{_blog_host(blog)}/posts", {"id": post_id})
         posts = resp.get("posts") or []
         if not posts:
-            raise SystemExit(f"Couldn't find post {post_id} on {blog}.")
+            raise LookupError(f"Couldn't find post {post_id} on {blog}.")
         return posts[0]
 
     def reblog(self, to_blog, post_id, reblog_key, comment=None, tags=None):
@@ -143,6 +173,88 @@ class Tumblr:
 def _blog_host(blog):
     blog = blog.strip()
     return blog if "." in blog else f"{blog}.tumblr.com"
+
+
+def request_token(ck, cs, callback):
+    auth = _oauth_header("POST", REQUEST_TOKEN_URL, ck, cs, extra_oauth={"oauth_callback": callback})
+    _, text = _http("POST", REQUEST_TOKEN_URL, {"Authorization": auth}, b"")
+    rt = dict(urllib.parse.parse_qsl(text))
+    if "oauth_token" not in rt:
+        raise TumblrError(400, f"Tumblr didn't accept those keys: {text[:200]}")
+    return rt["oauth_token"], rt.get("oauth_token_secret", ""), f"{AUTHORIZE_URL}?oauth_token={rt['oauth_token']}"
+
+
+def access_token(ck, cs, token, token_secret, verifier):
+    auth = _oauth_header("POST", ACCESS_TOKEN_URL, ck, cs, token, token_secret,
+                         extra_oauth={"oauth_verifier": verifier})
+    _, text = _http("POST", ACCESS_TOKEN_URL, {"Authorization": auth}, b"")
+    at = dict(urllib.parse.parse_qsl(text))
+    if "oauth_token" not in at:
+        raise TumblrError(400, f"Couldn't finish connecting: {text[:200]}")
+    return at["oauth_token"], at["oauth_token_secret"]
+
+
+def blogs_of(cfg):
+    info = Tumblr(cfg).user_info()
+    return [b["name"] for b in info.get("user", {}).get("blogs", [])]
+
+
+# --------------------------------------------------------------------------- #
+#  The reblog loop (shared by the command line and the app)
+# --------------------------------------------------------------------------- #
+
+def reblog_loop(client, to_blog, post_id, reblog_key, count, interval, *,
+                comment=None, tags=None, start_delay=0, stop=None,
+                log=None, on_progress=None):
+    """Reblog `count` times, `interval` seconds apart. Returns how many succeeded.
+
+    stop: threading.Event that ends the loop early.
+    on_progress(done, next_at): called after each step; next_at is a datetime or None.
+    """
+    stop = stop or threading.Event()
+    log = log or (lambda m: None)
+    on_progress = on_progress or (lambda d, n: None)
+
+    if start_delay:
+        nxt = datetime.now() + timedelta(seconds=start_delay)
+        on_progress(0, nxt)
+        log(f"First reblog at {nxt:%H:%M}")
+        stop.wait(start_delay)
+
+    done = 0
+    while done < count and not stop.is_set():
+        n = done + 1
+        try:
+            resp = client.reblog(to_blog, post_id, reblog_key, comment, tags)
+            done += 1
+            log(f"Reblog {n} of {count} posted ✓")
+        except TumblrError as e:
+            if e.status == 429 or "limit" in str(e).lower():
+                wait = int(e.retry_after) if (e.retry_after or "").isdigit() else 3600
+                on_progress(done, datetime.now() + timedelta(seconds=wait))
+                log(f"Tumblr says slow down ({e}). Trying again in {human(wait)}.")
+                stop.wait(wait)
+                continue
+            if e.status in (401, 403):
+                raise TumblrError(e.status, f"Tumblr refused the reblog ({e}). Try reconnecting your account.")
+            if e.status >= 500:
+                log(f"Tumblr hiccup ({e}); trying again in 1 minute.")
+                stop.wait(60)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            log(f"Can't reach Tumblr ({getattr(e, 'reason', e)}); trying again in 1 minute.")
+            stop.wait(60)
+            continue
+
+        if done < count and not stop.is_set():
+            nxt = datetime.now() + timedelta(seconds=interval)
+            on_progress(done, nxt)
+            log(f"Next reblog at {nxt:%H:%M}")
+            stop.wait(interval)
+        else:
+            on_progress(done, None)
+    return done
 
 
 # --------------------------------------------------------------------------- #
@@ -248,43 +360,27 @@ def save_config(cfg):
 # --------------------------------------------------------------------------- #
 
 def cmd_setup(_args):
-    print(__doc__.strip().splitlines()[0])
-    print("\nStep 1 — register an app at https://www.tumblr.com/oauth/apps")
+    print("Tip: the easier way is to double-click the 'Start Reblog Bot' file instead.\n")
+    print("Step 1 — register an app at https://www.tumblr.com/oauth/apps")
     print("         (any name/description; for BOTH website and callback URL put: https://localhost/)")
     print("Step 2 — copy its 'OAuth Consumer Key' and 'Secret Key' here.\n")
     ck = input("OAuth Consumer Key: ").strip()
     cs = input("Secret Key: ").strip()
     if not ck or not cs:
         raise SystemExit("Both keys are needed.")
-
-    callback = "https://localhost/"
-    auth = _oauth_header("POST", REQUEST_TOKEN_URL, ck, cs,
-                         extra_oauth={"oauth_callback": callback})
-    _, text = _http("POST", REQUEST_TOKEN_URL, {"Authorization": auth}, b"")
-    rt = dict(urllib.parse.parse_qsl(text))
-    if "oauth_token" not in rt:
-        raise SystemExit(f"Tumblr didn't accept those keys: {text[:200]}")
-
-    print("\nStep 3 — open this link, log in, and click Allow:\n")
-    print(f"  {AUTHORIZE_URL}?oauth_token={rt['oauth_token']}\n")
-    print("Your browser will then go to a page that won't load (that's expected).")
-    redirected = input("Copy the WHOLE address from the address bar and paste it here: ").strip()
-    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(redirected).query))
-    verifier = q.get("oauth_verifier") or redirected
-    verifier = verifier.split("#")[0]
-
-    auth = _oauth_header("POST", ACCESS_TOKEN_URL, ck, cs, rt["oauth_token"],
-                         rt.get("oauth_token_secret", ""),
-                         extra_oauth={"oauth_verifier": verifier})
-    _, text = _http("POST", ACCESS_TOKEN_URL, {"Authorization": auth}, b"")
-    at = dict(urllib.parse.parse_qsl(text))
-    if "oauth_token" not in at:
-        raise SystemExit(f"Couldn't finish connecting: {text[:200]}")
-
-    cfg = {"consumer_key": ck, "consumer_secret": cs,
-           "oauth_token": at["oauth_token"], "oauth_token_secret": at["oauth_token_secret"]}
-    info = Tumblr(cfg).user_info()
-    blogs = [b["name"] for b in info.get("user", {}).get("blogs", [])]
+    try:
+        tok, tok_secret, url = request_token(ck, cs, "https://localhost/")
+        print("\nStep 3 — open this link, log in, and click Allow:\n")
+        print(f"  {url}\n")
+        print("Your browser will then go to a page that won't load (that's expected).")
+        redirected = input("Copy the WHOLE address from the address bar and paste it here: ").strip()
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(redirected).query))
+        verifier = (q.get("oauth_verifier") or redirected).split("#")[0]
+        at, at_secret = access_token(ck, cs, tok, tok_secret, verifier)
+        cfg = {"consumer_key": ck, "consumer_secret": cs, "oauth_token": at, "oauth_token_secret": at_secret}
+        blogs = blogs_of(cfg)
+    except TumblrError as e:
+        raise SystemExit(str(e))
     cfg["blog"] = blogs[0] if blogs else ""
     if len(blogs) > 1:
         print("\nYour blogs: " + ", ".join(blogs))
@@ -323,7 +419,10 @@ def cmd_run(args):
     tags = ",".join(t.strip().lstrip("#") for t in args.tags.split(",") if t.strip()) if args.tags else None
 
     client = Tumblr(cfg)
-    post = client.get_post(src_blog, post_id)
+    try:
+        post = client.get_post(src_blog, post_id)
+    except (LookupError, TumblrError) as e:
+        raise SystemExit(str(e))
     reblog_key = post["reblog_key"]
     summary = (post.get("summary") or post.get("slug") or "").replace("\n", " ")[:60]
     log(f"Found post {post_id} on {src_blog}: \"{summary}\"")
@@ -340,55 +439,22 @@ def cmd_run(args):
             t += timedelta(seconds=interval)
         return
 
-    stop = {"now": False}
+    stop = threading.Event()
 
     def _stop(*_):
-        if stop["now"]:
+        if stop.is_set():
             sys.exit(1)
-        stop["now"] = True
-        log("Stopping after this step… (press Ctrl+C again to quit immediately)")
+        stop.set()
+        log("Stopping… (press Ctrl+C again to quit immediately)")
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
-    def sleep(seconds):
-        end = time.monotonic() + seconds
-        while not stop["now"] and time.monotonic() < end:
-            time.sleep(min(1, end - time.monotonic()))
-
-    if start_delay:
-        sleep(start_delay)
-
-    done = 0
-    while done < args.count and not stop["now"]:
-        n = done + 1
-        try:
-            resp = client.reblog(to_blog, post_id, reblog_key, args.comment, tags)
-            new_id = resp.get("id_string") or resp.get("id") or "?"
-            log(f"[{n}/{args.count}] reblogged ✓ (new post id {new_id})")
-            done += 1
-        except TumblrError as e:
-            if e.status == 429 or "limit" in str(e).lower():
-                wait = int(e.retry_after) if (e.retry_after or "").isdigit() else 3600
-                log(f"[{n}/{args.count}] Tumblr says slow down ({e}). Waiting {human(wait)}…")
-                sleep(wait)
-                continue
-            if e.status in (401, 403):
-                raise SystemExit(f"Tumblr refused ({e}). Try running setup again.")
-            if e.status >= 500:
-                log(f"[{n}/{args.count}] Tumblr hiccup ({e}); retrying in 1m")
-                sleep(60)
-                continue
-            raise SystemExit(f"Reblog failed: {e}")
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            log(f"[{n}/{args.count}] Network problem ({e}); retrying in 1m")
-            sleep(60)
-            continue
-
-        if done < args.count and not stop["now"]:
-            nxt = datetime.now() + timedelta(seconds=interval)
-            log(f"Next reblog at {nxt:%H:%M:%S}")
-            sleep(interval)
-
+    try:
+        done = reblog_loop(client, to_blog, post_id, reblog_key, args.count, interval,
+                           comment=args.comment, tags=tags, start_delay=start_delay,
+                           stop=stop, log=log)
+    except TumblrError as e:
+        raise SystemExit(f"Reblog failed: {e}")
     log(f"Finished: {done} of {args.count} reblog(s) done.")
 
 
