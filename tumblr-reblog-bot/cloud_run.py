@@ -55,11 +55,22 @@ def continue_later(remaining, wait_seconds, form):
             fail(f"Couldn't schedule the next stretch (HTTP {r.status}).")
 
 
+def unpack_keys():
+    """TUMBLR_KEYS: all four codes in one secret, separated by spaces or new lines."""
+    packed = os.environ.get("TUMBLR_KEYS", "").split()
+    if len(packed) == 4:
+        for name, value in zip(("CONSUMER_KEY", "CONSUMER_SECRET", "OAUTH_TOKEN", "OAUTH_TOKEN_SECRET"), packed):
+            os.environ.setdefault("TUMBLR_" + name, value)
+    elif packed:
+        fail("The TUMBLR_KEYS secret should hold exactly four codes separated by spaces.")
+
+
 def main():
+    unpack_keys()
     try:
         cfg = rb.load_config()
     except SystemExit:
-        fail("Tumblr keys are missing. Add the four TUMBLR_ secrets in the repository's "
+        fail("Tumblr keys are missing. Add the TUMBLR_KEYS secret in the repository's "
              "Settings → Secrets and variables → Actions (see tumblr-reblog-bot/ONLINE.md).")
 
     form = {k: inp(k) for k in ("post_url", "count", "every_minutes", "start_in_minutes", "blog", "tags", "comment")}
