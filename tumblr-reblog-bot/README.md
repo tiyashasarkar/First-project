@@ -1,7 +1,8 @@
 # 🔁 Reblog Bot
 
-Reblogs your own Tumblr post as many times as you want, with a gap you choose
-(every 5 minutes, every hour…). You fill in a few boxes and press **Go**.
+Have one or more Tumblr accounts reblog a post as many times as you want, with a gap
+you choose (every 5 minutes, every hour…). The accounts take turns. You fill in a few
+boxes and press **Go**.
 
 ## First time only (about 5 minutes)
 
@@ -19,14 +20,20 @@ Reblogs your own Tumblr post as many times as you want, with a gap you choose
 
 A text window opens (leave it open) and the bot opens in your web browser.
 
-**3. Connect your Tumblr**: step 1 on the page walks you through it with copy buttons.
-You make a free "app" on Tumblr's site, paste its two keys into the boxes, then click
-**Allow** on Tumblr. You never type your Tumblr password into the bot.
+**3. Add the accounts that will reblog**: step 1 on the page walks you through it.
+You make a free "app" on Tumblr's site once, paste its two keys into the boxes, then log in
+as the reblogging account and click **Allow**. To add more accounts: log out on tumblr.com,
+click **+ Add another Tumblr account**, log in as the next one, click **Allow**.
+Passwords are only ever typed on Tumblr's own site, never into the bot.
+
+*Mac tip:* if the Mac won't open the Start file, open **Terminal** and paste
+`python3 ~/Downloads/tumblr-reblog-bot/app.py`, then press Enter.
 
 ## Every time after that
 
 1. Double-click **Start Reblog Bot**.
-2. Paste your post's link, pick how many reblogs and how often, then press **Go!**
+2. Paste the post's link, tick which blogs should reblog it, pick how many reblogs
+   and how often, then press **Go!**
 3. Leave the text window open and the computer on until it says **All done! 🎉**
 
 You can close the browser tab while it runs. Double-click Start Reblog Bot again to check
@@ -37,7 +44,9 @@ on it. Press **Stop** on the page to cancel the rest.
   The bot keeps your computer from going to sleep while a schedule runs. Leave laptops plugged in.
 - Tumblr allows about **250 posts a day**, and reblogs count. If Tumblr says "slow down",
   the bot waits and carries on by itself.
-- Reblogging the same post very often can look like spam. A few times a day usually works best.
+- Each account has its own daily limit. If one hits it, the others carry on.
+- Tumblr's rules forbid spam and fake engagement, and may flag accounts that reblog the same
+  post very often. A few times a day, with longer gaps, is safest.
 - Your Tumblr connection is saved in `config.json` in this folder. Don't share that file.
 
 ---

@@ -2,10 +2,13 @@
 """
 Reblog Bot — the point-and-click version.
 
-Double-click "Start Reblog Bot" (Mac or Windows) and this opens a page in your
-web browser with boxes to fill in and a Go button. Nothing to install besides Python.
+Connect one or more Tumblr accounts, paste the link to a post, pick how many
+reblogs and how often, press Go. The chosen blogs take turns reblogging it.
+
+Start it with "Start Reblog Bot (Mac/Windows)" or:  python3 app.py
 """
 
+import hashlib
 import json
 import os
 import subprocess
@@ -25,8 +28,8 @@ CALLBACK = f"{ADDRESS}/callback"
 ALLOWED_HOSTS = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
 
 lock = threading.Lock()
-pending_oauth = {}          # request token -> secret, while you're on Tumblr's Allow page
-session = {"blogs": [], "connected": False, "connect_error": ""}
+pending_oauth = {}          # request token -> secret, while someone is on Tumblr's Allow page
+accounts_info = {}          # account id -> {"name", "blogs", "error"}
 job = {"running": False}
 stop_event = threading.Event()
 
@@ -36,45 +39,60 @@ stop_event = threading.Event()
 # --------------------------------------------------------------------------- #
 
 def read_cfg():
+    cfg = {}
     if os.path.exists(rb.CONFIG_PATH):
         try:
             with open(rb.CONFIG_PATH) as f:
-                return json.load(f)
+                cfg = json.load(f)
         except (OSError, ValueError):
-            pass
-    return {}
-
-
-def update_cfg(**changes):
-    cfg = read_cfg()
-    cfg.update(changes)
-    for k in [k for k, v in cfg.items() if v is None]:
-        del cfg[k]
-    rb.save_config(cfg)
+            cfg = {}
+    # Older versions stored a single account at the top level.
+    if cfg.get("oauth_token") and not cfg.get("accounts"):
+        cfg["accounts"] = [{"oauth_token": cfg["oauth_token"], "oauth_token_secret": cfg["oauth_token_secret"]}]
+    cfg.pop("oauth_token", None)
+    cfg.pop("oauth_token_secret", None)
+    cfg.setdefault("accounts", [])
     return cfg
 
 
-def has_tokens(cfg):
-    return all(cfg.get(k) for k in ("consumer_key", "consumer_secret", "oauth_token", "oauth_token_secret"))
+def write_cfg(cfg):
+    rb.save_config({k: v for k, v in cfg.items() if v is not None})
 
 
-def check_connection():
-    cfg = read_cfg()
-    if not has_tokens(cfg):
-        session.update(connected=False, blogs=[])
-        return
+def acct_id(acct):
+    return hashlib.sha1(acct["oauth_token"].encode()).hexdigest()[:10]
+
+
+def client_for(cfg, acct):
+    return rb.Tumblr({"consumer_key": cfg["consumer_key"], "consumer_secret": cfg["consumer_secret"],
+                      "oauth_token": acct["oauth_token"], "oauth_token_secret": acct["oauth_token_secret"]})
+
+
+def load_account(cfg, acct):
+    """Ask Tumblr who this account is and which blogs it has."""
+    aid = acct_id(acct)
     try:
-        blogs = rb.blogs_of(cfg)
-        session.update(connected=True, blogs=blogs, connect_error="")
-        if blogs and cfg.get("blog") not in blogs:
-            update_cfg(blog=blogs[0])
+        user = client_for(cfg, acct).user_info().get("user", {})
+        info = {"name": user.get("name") or acct.get("name") or "?",
+                "blogs": [b["name"] for b in user.get("blogs", [])], "error": ""}
     except rb.TumblrError as e:
-        session.update(connected=False, blogs=[],
-                       connect_error="Tumblr didn't accept your saved login. Please connect again."
-                       if e.status in (401, 403) else f"Couldn't check your Tumblr login: {e}")
+        info = {"name": acct.get("name") or "?", "blogs": [],
+                "error": "Tumblr no longer accepts this account's login. Remove it and add it again."
+                if e.status in (401, 403) else f"Couldn't check this account: {e}"}
     except OSError as e:
-        session.update(connected=False, blogs=[],
-                       connect_error=f"Couldn't reach Tumblr. Are you online? ({getattr(e, 'reason', e)})")
+        info = {"name": acct.get("name") or "?", "blogs": [],
+                "error": f"Couldn't reach Tumblr. Are you online? ({getattr(e, 'reason', e)})"}
+    with lock:
+        accounts_info[aid] = info
+    return info
+
+
+def check_accounts():
+    cfg = read_cfg()
+    if not (cfg.get("consumer_key") and cfg.get("consumer_secret")):
+        return
+    for acct in cfg["accounts"]:
+        load_account(cfg, acct)
 
 
 # --------------------------------------------------------------------------- #
@@ -116,10 +134,10 @@ def job_log(msg):
     print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
     with lock:
         job.setdefault("log", []).append(line)
-        job["log"] = job["log"][-200:]
+        job["log"] = job["log"][-300:]
 
 
-def run_job(cfg, to_blog, post_id, reblog_key, count, interval, start_delay, comment, tags):
+def run_job(targets, post_id, reblog_key, count, interval, start_delay, comment, tags):
     def progress(done, nxt):
         with lock:
             job["done"] = done
@@ -127,9 +145,9 @@ def run_job(cfg, to_blog, post_id, reblog_key, count, interval, start_delay, com
 
     with KeepAwake():
         try:
-            done = rb.reblog_loop(rb.Tumblr(cfg), to_blog, post_id, reblog_key, count, interval,
+            done = rb.reblog_loop(None, None, post_id, reblog_key, count, interval,
                                   comment=comment, tags=tags, start_delay=start_delay,
-                                  stop=stop_event, log=job_log, on_progress=progress)
+                                  stop=stop_event, log=job_log, on_progress=progress, targets=targets)
             if stop_event.is_set() and done < count:
                 job_log(f"Stopped. {done} of {count} reblogs were posted.")
             else:
@@ -149,16 +167,26 @@ def start_job(data):
     if job.get("running"):
         raise ValueError("A schedule is already running. Stop it first.")
     cfg = read_cfg()
-    if not has_tokens(cfg) or not session["connected"]:
-        raise ValueError("Connect your Tumblr account first (step 1).")
+    by_id = {acct_id(a): a for a in cfg["accounts"]}
+    if not by_id:
+        raise ValueError("Connect at least one Tumblr account first (step 1).")
 
-    to_blog = (data.get("blog") or cfg.get("blog") or "").strip()
-    if not to_blog:
-        raise ValueError("Pick which of your blogs the reblogs should go to.")
+    # Which blogs reblog: a list of "accountid:blogname".
+    targets, names = [], []
+    for item in data.get("targets") or []:
+        aid, _, blog = str(item).partition(":")
+        if aid in by_id and blog:
+            targets.append((client_for(cfg, by_id[aid]), blog))
+            names.append(blog)
+    if not targets:
+        raise ValueError("Tick at least one blog that should do the reblogging.")
+
     post_url = (data.get("post_url") or "").strip()
     if not post_url:
-        raise ValueError("Paste the link to your post.")
-    src_blog, post_id = rb.parse_post_url(post_url, default_blog=to_blog)
+        raise ValueError("Paste the link to the post.")
+    src_blog, post_id = rb.parse_post_url(post_url, default_blog=None) if not post_url.isdigit() else (None, None)
+    if not post_id:
+        raise ValueError("Paste the full link to the post, not just its number.")
 
     try:
         count = int(data.get("count"))
@@ -167,8 +195,7 @@ def start_job(data):
         raise ValueError("Fill in how many reblogs and how often, using numbers.")
     if not 1 <= count <= 1000:
         raise ValueError("Number of reblogs must be between 1 and 1000.")
-    unit = 3600 if data.get("unit") == "hours" else 60
-    interval = int(every * unit)
+    interval = int(every * (3600 if data.get("unit") == "hours" else 60))
     if interval < rb.MIN_INTERVAL_SECONDS:
         raise ValueError("The gap between reblogs has to be at least 1 minute.")
 
@@ -183,7 +210,7 @@ def start_job(data):
     comment = (data.get("comment") or "").strip() or None
 
     try:
-        post = rb.Tumblr(cfg).get_post(src_blog, post_id)
+        post = targets[0][0].get_post(src_blog, post_id)
     except LookupError:
         raise ValueError("Couldn't find that post. Check the link, and that the post isn't private.")
     except rb.TumblrError as e:
@@ -192,31 +219,35 @@ def start_job(data):
         raise ValueError(f"Tumblr said: {e}")
 
     label = (post.get("summary") or post.get("slug") or f"post {post_id}").replace("\n", " ")[:80]
-    update_cfg(blog=to_blog, last_form={k: data.get(k) for k in
-               ("post_url", "count", "every", "unit", "start_mode", "start_after", "tags", "comment")})
+    cfg["last_form"] = {k: data.get(k) for k in
+                        ("post_url", "count", "every", "unit", "start_mode", "start_after", "tags", "comment", "targets")}
+    write_cfg(cfg)
 
     stop_event.clear()
     with lock:
         job.clear()
-        job.update(running=True, done=0, total=count, interval=interval, blog=to_blog,
-                   post_label=label, post_url=post_url, log=[], error=None, next_at=None,
+        job.update(running=True, done=0, total=count, interval=interval, post_label=label,
+                   post_url=post_url, log=[], error=None, next_at=None,
                    started_at=datetime.now().isoformat(timespec="seconds"))
-    job_log(f"Starting: {count} reblogs of “{label}” to {to_blog}, every {rb.human(interval)}.")
+    who = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1] + " taking turns"
+    job_log(f"Starting: {count} reblogs of “{label}” from {src_blog}, every {rb.human(interval)} — by {who}.")
     threading.Thread(target=run_job, daemon=True,
-                     args=(cfg, to_blog, post_id, post["reblog_key"], count, interval,
-                           start_delay, comment, tags)).start()
+                     args=(targets, post_id, post["reblog_key"], count, interval, start_delay, comment, tags)).start()
 
 
 def state():
     cfg = read_cfg()
     with lock:
         j = json.loads(json.dumps(job))
+        info = dict(accounts_info)
+    accounts = []
+    for a in cfg["accounts"]:
+        aid = acct_id(a)
+        i = info.get(aid, {"name": a.get("name", "…"), "blogs": [], "error": "", "loading": True})
+        accounts.append({"id": aid, **i})
     return {
         "has_keys": bool(cfg.get("consumer_key") and cfg.get("consumer_secret")),
-        "connected": session["connected"],
-        "connect_error": session["connect_error"],
-        "blogs": session["blogs"],
-        "blog": cfg.get("blog", ""),
+        "accounts": accounts,
         "last_form": cfg.get("last_form", {}),
         "job": j,
         "callback": CALLBACK,
@@ -272,15 +303,20 @@ class Handler(BaseHTTPRequestHandler):
         secret = pending_oauth.pop(token, None) if token else None
         if not verifier or secret is None:
             return self._send(400, message_page(
-                "That didn't work", "Tumblr didn't send the approval back. Go back and click Connect again."), "text/html")
+                "That didn't work", "Tumblr didn't send the approval back. Go back and try again."), "text/html")
         cfg = read_cfg()
         try:
             at, at_secret = rb.access_token(cfg["consumer_key"], cfg["consumer_secret"], token, secret, verifier)
         except (rb.TumblrError, OSError, KeyError) as e:
             return self._send(400, message_page("That didn't work", f"Tumblr said: {e}"), "text/html")
-        update_cfg(oauth_token=at, oauth_token_secret=at_secret)
-        check_connection()
-        self._redirect("/?connected=1")
+        new = {"oauth_token": at, "oauth_token_secret": at_secret}
+        info = load_account(cfg, new)
+        new["name"] = info["name"]
+        # Same Tumblr user connected again: replace instead of listing it twice.
+        cfg["accounts"] = [a for a in cfg["accounts"] if a.get("name") != new["name"] or new["name"] == "?"]
+        cfg["accounts"].append(new)
+        write_cfg(cfg)
+        self._redirect(f"/?added={urllib.parse.quote(info['name'])}")
 
     def do_POST(self):
         if not self._host_ok():
@@ -294,9 +330,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         try:
             if path == "/api/connect":
+                cfg = read_cfg()
                 ck = (data.get("consumer_key") or "").strip()
                 cs = (data.get("consumer_secret") or "").strip()
-                cfg = read_cfg()
                 if ck or cs:
                     if not (ck and cs):
                         raise ValueError("Paste both keys: the OAuth Consumer Key and the Secret Key.")
@@ -310,16 +346,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Tumblr didn't accept those keys. Check you copied the "
                                      "OAuth Consumer Key and the Secret Key (no extra spaces).")
                 pending_oauth[tok] = secret
-                update_cfg(consumer_key=ck, consumer_secret=cs)
+                cfg.update(consumer_key=ck, consumer_secret=cs)
+                write_cfg(cfg)
                 self._send(200, {"authorize_url": url})
+            elif path == "/api/remove_account":
+                if job.get("running"):
+                    raise ValueError("Stop the running schedule first.")
+                cfg = read_cfg()
+                cfg["accounts"] = [a for a in cfg["accounts"] if acct_id(a) != data.get("id")]
+                write_cfg(cfg)
+                self._send(200, state())
             elif path == "/api/forget_keys":
                 if job.get("running"):
                     raise ValueError("Stop the running schedule first.")
-                update_cfg(consumer_key=None, consumer_secret=None, oauth_token=None, oauth_token_secret=None)
-                session.update(connected=False, blogs=[], connect_error="")
-                self._send(200, state())
-            elif path == "/api/blog":
-                update_cfg(blog=(data.get("blog") or "").strip())
+                write_cfg({})
+                accounts_info.clear()
                 self._send(200, state())
             elif path == "/api/start":
                 start_job(data)
@@ -356,7 +397,7 @@ PAGE = r"""<!doctype html>
   .sub{color:var(--muted);margin:0 0 22px}
   .card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:20px 22px;margin-bottom:18px;box-shadow:0 2px 10px #e0608a12}
   .card h2{font-size:1.15rem;margin:0 0 12px;display:flex;align-items:center;gap:10px}
-  .num{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--pink);color:#fff;font-size:.95rem}
+  .num{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--pink);color:#fff;font-size:.95rem;flex:none}
   .done .num{background:var(--ok)}
   label{display:block;font-weight:600;margin:14px 0 6px}
   .hint{font-weight:400;color:var(--muted);font-size:.9rem}
@@ -366,21 +407,29 @@ PAGE = r"""<!doctype html>
   button{font:inherit;font-weight:700;border:0;border-radius:12px;padding:13px 20px;cursor:pointer}
   .go{background:var(--pink);color:#fff;width:100%;font-size:1.15rem;margin-top:18px}
   .go:hover{background:var(--pink-d)}
+  .add{background:var(--soft);color:var(--pink-d);border:2px dashed var(--line);width:100%;margin-top:12px}
   .ghost{background:transparent;color:var(--pink-d);padding:6px 0;font-weight:600}
   .stop{background:#fff;color:var(--bad);border:2px solid var(--bad);width:100%;margin-top:14px}
   button:disabled{opacity:.5;cursor:default}
   .err{background:#fdecea;color:var(--bad);border-radius:10px;padding:10px 12px;margin-top:12px;display:none}
-  .okmsg{color:var(--ok);font-weight:600}
+  .good{background:#e9f6ef;color:var(--ok);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-weight:600}
   ol.steps{padding-left:20px;margin:6px 0}
   ol.steps li{margin-bottom:10px}
   .copy{display:flex;gap:6px;align-items:center;margin:4px 0}
   .copy code{flex:1;background:var(--soft);border:1px dashed var(--line);border-radius:8px;padding:6px 9px;font-size:.9rem;word-break:break-all}
   .copy button{padding:6px 10px;font-size:.85rem;background:var(--soft);color:var(--pink-d);border:1px solid var(--line)}
   a{color:var(--pink-d)}
+  .acct{border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin-top:10px;display:flex;justify-content:space-between;align-items:center;gap:10px}
+  .acct b{display:block}.acct .x{background:none;color:var(--muted);font-weight:600;padding:4px 8px;font-size:.9rem}
+  .acct .bad{color:var(--bad);font-size:.9rem}
+  .tip{background:var(--soft);border-radius:10px;padding:10px 12px;font-size:.92rem;margin-top:12px}
+  .blogs label{display:flex;align-items:center;gap:10px;font-weight:500;margin:6px 0;padding:8px 12px;border:1px solid var(--line);border-radius:10px;cursor:pointer}
+  .blogs input{width:20px;height:20px;accent-color:var(--pink);flex:none}
+  .blogs .who{color:var(--muted);font-size:.85rem;margin-left:auto}
   .bar{height:14px;background:var(--soft);border-radius:99px;overflow:hidden;border:1px solid var(--line)}
   .bar>div{height:100%;background:var(--pink);width:0;transition:width .4s}
   .big{font-size:1.25rem;font-weight:700;margin:10px 0 2px}
-  .log{max-height:220px;overflow:auto;background:var(--soft);border-radius:10px;padding:8px 12px;margin-top:14px;font-size:.92rem}
+  .log{max-height:240px;overflow:auto;background:var(--soft);border-radius:10px;padding:8px 12px;margin-top:14px;font-size:.92rem}
   .log div{padding:2px 0}.log span{color:var(--muted);margin-right:8px}
   .warn{background:#fff8e6;border:1px solid #f3dfa8;border-radius:10px;padding:10px 12px;font-size:.92rem;margin-top:14px}
   details summary{cursor:pointer;color:var(--pink-d);font-weight:600;margin-top:14px}
@@ -388,24 +437,12 @@ PAGE = r"""<!doctype html>
 </style></head>
 <body><main>
   <h1>🔁 Reblog Bot</h1>
-  <p class="sub">Reblog your own post as many times as you like, on a timer.</p>
+  <p class="sub">Have your Tumblr accounts reblog a post on a timer.</p>
 
   <!-- STEP 1 -->
   <section class="card" id="connectCard">
-    <h2><span class="num">1</span> Connect your Tumblr</h2>
-
-    <div id="connected" class="hidden">
-      <p class="okmsg">✓ Connected to Tumblr</p>
-      <label for="blog">Post the reblogs on this blog</label>
-      <select id="blog"></select>
-      <button class="ghost" id="reconnect">Connect a different account</button>
-    </div>
-
-    <div id="needConnect" class="hidden">
-      <p>You're nearly there. Click the button, log in to Tumblr if asked, then click <b>Allow</b>.</p>
-      <button class="go" id="connectSaved">Connect to Tumblr</button>
-      <button class="ghost" id="newKeys">Start over with new keys</button>
-    </div>
+    <h2><span class="num">1</span> Tumblr accounts that will reblog</h2>
+    <div class="good hidden" id="addedMsg"></div>
 
     <div id="needKeys" class="hidden">
       <p>Tumblr makes everyone do this once. It takes about 2 minutes, and you never have to do it again.</p>
@@ -416,7 +453,7 @@ PAGE = r"""<!doctype html>
           <div><b>Application website:</b></div>
           <div class="copy"><code id="cWebsite"></code><button data-copy="cWebsite">Copy</button></div>
           <div class="hint">If Tumblr won't accept that, put your blog's address instead, e.g. https://yourblog.tumblr.com</div>
-          <div><b>Application description:</b> anything, e.g. <i>Reblogs my own posts</i></div>
+          <div><b>Application description:</b> anything, e.g. <i>Reblogs posts on a timer</i></div>
           <div><b>Administrative contact email:</b> your email</div>
           <div><b>Default callback URL:</b></div>
           <div class="copy"><code id="cCallback"></code><button data-copy="cCallback">Copy</button></div>
@@ -428,8 +465,21 @@ PAGE = r"""<!doctype html>
       <input id="ck" autocomplete="off" spellcheck="false">
       <label for="cs">Secret Key</label>
       <input id="cs" autocomplete="off" spellcheck="false">
-      <button class="go" id="connectKeys">Connect to Tumblr</button>
-      <p class="hint">Next, Tumblr asks you to <b>Allow</b>. You come straight back here afterwards.</p>
+      <button class="go" id="connectKeys">Save keys & add the first account</button>
+      <p class="hint">Tumblr then asks you to log in and click <b>Allow</b>. Log in as the account that should do the reblogging.</p>
+    </div>
+
+    <div id="haveKeys" class="hidden">
+      <div id="acctList"></div>
+      <p class="hint hidden" id="noAccts">No accounts added yet.</p>
+      <button class="add" id="addAcct">+ Add a Tumblr account</button>
+      <div class="tip"><b>How to add another account:</b> Tumblr adds whichever account is logged in.
+        <ol class="steps" style="margin-top:6px">
+          <li>On <a href="https://www.tumblr.com" target="_blank" rel="noopener">tumblr.com</a>, <b>log out</b> (Settings ⚙ → Log out).</li>
+          <li>Come back here, click <b>+ Add a Tumblr account</b>, log in as the other account, and click <b>Allow</b>.</li>
+        </ol>
+        Repeat for each account. Already-added accounts stay connected after you log out.</div>
+      <button class="ghost" id="forget">Start over (forget everything)</button>
     </div>
     <div class="err" id="connectErr"></div>
   </section>
@@ -437,10 +487,13 @@ PAGE = r"""<!doctype html>
   <!-- STEP 2 -->
   <section class="card" id="formCard">
     <h2><span class="num">2</span> Choose your reblogs</h2>
-    <label for="post">Link to your post <span class="hint">(on the post, click ··· or the share arrow, then “Copy link”)</span></label>
+    <label for="post">Link to the post <span class="hint">(on the post, click ··· or the share arrow, then “Copy link”)</span></label>
     <input id="post" placeholder="https://www.tumblr.com/yourblog/123456789…" spellcheck="false">
 
-    <label for="count">How many reblogs?</label>
+    <label>Which blogs should reblog it? <span class="hint">(they take turns)</span></label>
+    <div class="blogs" id="blogs"><p class="hint">Add an account in step 1 first.</p></div>
+
+    <label for="count">How many reblogs in total?</label>
     <input id="count" type="number" min="1" max="1000" value="5">
 
     <label>How often?</label>
@@ -458,9 +511,9 @@ PAGE = r"""<!doctype html>
     <details>
       <summary>Add tags or a comment (optional)</summary>
       <label for="tags">Tags <span class="hint">(separate with commas)</span></label>
-      <input id="tags" placeholder="art, my art, oc">
+      <input id="tags" placeholder="art, oc">
       <label for="comment">Comment added to each reblog</label>
-      <textarea id="comment" rows="2" placeholder="in case you missed it 💕"></textarea>
+      <textarea id="comment" rows="2" placeholder="omg look at this 💕"></textarea>
     </details>
 
     <p class="hint" id="preview" style="margin-top:14px"></p>
@@ -475,13 +528,14 @@ PAGE = r"""<!doctype html>
     <div class="big" id="statusBig"></div>
     <div class="hint" id="statusSmall"></div>
     <button class="stop" id="stop">Stop</button>
-    <div class="warn" id="keepOpen">Keep this computer on and leave the <b>Reblog Bot window</b> (the black/white text window) open until it's finished. You can close this browser tab, though. To see progress again, double-click “Start Reblog Bot”.</div>
+    <div class="warn" id="keepOpen">Keep this computer on and leave the <b>Reblog Bot window</b> (the Terminal text window) open until it's finished. You can close this browser tab, though. To check on it, go to <b>localhost:8765</b> in your browser.</div>
     <div class="log" id="log"></div>
   </section>
 </main>
 <script>
 const $ = id => document.getElementById(id);
-let S = null, formFilled = false;
+const esc = s => String(s).replace(/[<&>"]/g, c => ({"<":"&lt;","&":"&amp;",">":"&gt;",'"':"&quot;"}[c]));
+let S = null, formFilled = false, blogsKey = "", checked = null;
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} :
@@ -496,20 +550,39 @@ function fmtDur(sec) {
   const h = Math.floor(sec / 3600), m = Math.round(sec % 3600 / 60);
   return [h ? h + (h == 1 ? " hour" : " hours") : "", m ? m + (m == 1 ? " minute" : " minutes") : ""].filter(Boolean).join(" ") || "under a minute";
 }
+function selectedTargets() { return [...document.querySelectorAll("#blogs input:checked")].map(i => i.value); }
+
+function renderBlogs() {
+  const items = [];
+  for (const a of S.accounts) for (const b of a.blogs) items.push({v: a.id + ":" + b, b, who: a.name});
+  const key = JSON.stringify(items);
+  if (key === blogsKey) return;
+  const prev = blogsKey ? selectedTargets() : (S.last_form.targets || null);
+  blogsKey = key;
+  if (!items.length) { $("blogs").innerHTML = '<p class="hint">Add an account in step 1 first.</p>'; return; }
+  $("blogs").innerHTML = items.map(i =>
+    `<label><input type="checkbox" value="${esc(i.v)}" ${!prev || prev.includes(i.v) ? "checked" : ""}> ${esc(i.b)}<span class="who">${esc(i.who)}</span></label>`).join("");
+  document.querySelectorAll("#blogs input").forEach(i => i.onchange = preview);
+  preview();
+}
 
 function render() {
   if (!S) return;
   $("cWebsite").textContent = S.website; $("cCallback").textContent = S.callback;
-  $("connected").classList.toggle("hidden", !S.connected);
-  $("needConnect").classList.toggle("hidden", S.connected || !S.has_keys);
-  $("needKeys").classList.toggle("hidden", S.connected || S.has_keys);
-  $("connectCard").classList.toggle("done", S.connected);
-  if (S.connect_error && !S.connected) showErr($("connectErr"), S.connect_error);
-  const sel = $("blog");
-  if (sel.dataset.v !== JSON.stringify(S.blogs) + S.blog) {
-    sel.innerHTML = S.blogs.map(b => `<option>${b.replace(/[<&>"]/g, "")}</option>`).join("");
-    sel.value = S.blog; sel.dataset.v = JSON.stringify(S.blogs) + S.blog;
-  }
+  $("needKeys").classList.toggle("hidden", S.has_keys);
+  $("haveKeys").classList.toggle("hidden", !S.has_keys);
+  const ok = S.accounts.filter(a => a.blogs.length);
+  $("connectCard").classList.toggle("done", ok.length > 0);
+  $("noAccts").classList.toggle("hidden", S.accounts.length > 0);
+  $("addAcct").textContent = S.accounts.length ? "+ Add another Tumblr account" : "+ Add a Tumblr account";
+  $("acctList").innerHTML = S.accounts.map(a => `<div class="acct"><div><b>✓ ${esc(a.name)}</b>
+      ${a.error ? `<span class="bad">${esc(a.error)}</span>` : `<span class="hint">${a.loading ? "checking…" : esc(a.blogs.join(", "))}</span>`}</div>
+      <button class="x" data-rm="${a.id}">Remove</button></div>`).join("");
+  document.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
+    if (!confirm("Remove this account from Reblog Bot?")) return;
+    try { S = await api("/api/remove_account", {id: b.dataset.rm}); render(); } catch (e) { showErr($("connectErr"), e.message); }
+  });
+  renderBlogs();
   if (!formFilled && S.last_form) {
     const f = S.last_form;
     for (const [id, k] of [["post","post_url"],["count","count"],["every","every"],["unit","unit"],["startMode","start_mode"],["startAfter","start_after"],["tags","tags"],["comment","comment"]])
@@ -519,8 +592,10 @@ function render() {
   const j = S.job || {};
   const busy = !!j.running;
   $("formCard").classList.toggle("hidden", busy);
-  $("go").disabled = !S.connected;
-  if ($("go").textContent !== "Checking your post…") $("go").textContent = S.connected ? "Go!" : "Connect your Tumblr first (step 1)";
+  if ($("go").textContent !== "Checking the post…") {
+    $("go").disabled = !ok.length;
+    $("go").textContent = ok.length ? "Go!" : "Add a Tumblr account first (step 1)";
+  }
   $("statusCard").classList.toggle("hidden", !j.started_at);
   if (j.started_at) {
     const pct = j.total ? Math.round(100 * j.done / j.total) : 0;
@@ -532,20 +607,20 @@ function render() {
       : (j.error ? j.error : "Fill in step 2 again to start a new one.");
     $("stop").classList.toggle("hidden", !busy);
     $("keepOpen").classList.toggle("hidden", !busy);
-    $("log").innerHTML = (j.log || []).slice().reverse()
-      .map(l => `<div><span>${l.time}</span>${l.msg.replace(/[<&>]/g, c => ({"<":"&lt;","&":"&amp;",">":"&gt;"}[c]))}</div>`).join("");
+    $("log").innerHTML = (j.log || []).slice().reverse().map(l => `<div><span>${l.time}</span>${esc(l.msg)}</div>`).join("");
   }
 }
 
 function preview() {
   const n = +$("count").value, every = +$("every").value * ($("unit").value === "hours" ? 3600 : 60);
   const wait = $("startMode").value === "later" ? +$("startAfter").value * 60 : 0;
-  if (!(n >= 1) || !(every > 0)) { $("preview").textContent = ""; return; }
-  const total = wait + every * (n - 1);
-  const end = new Date(Date.now() + total * 1000);
+  const t = selectedTargets().map(v => v.split(":").slice(1).join(":"));
+  if (!(n >= 1) || !(every > 0) || !t.length) { $("preview").textContent = ""; return; }
+  const end = new Date(Date.now() + (wait + every * (n - 1)) * 1000);
+  const who = t.length === 1 ? `by ${t[0]}` : `${t.slice(0, -1).join(", ")} and ${t[t.length - 1]} taking turns`;
   $("preview").textContent = n === 1
-    ? `1 reblog${wait ? ", at " + fmtTime(end) : ", right away"}.`
-    : `${n} reblogs, one every ${fmtDur(every)}. The last one goes out around ${end.toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})}.`;
+    ? `1 reblog ${who}${wait ? ", at " + fmtTime(end) : ", right away"}.`
+    : `${n} reblogs, one every ${fmtDur(every)}, ${who}. The last one goes out around ${end.toLocaleString([], {weekday: "short", hour: "numeric", minute: "2-digit"})}.`;
 }
 
 async function refresh() { try { S = await api("/api/state"); render(); } catch (e) {} }
@@ -556,12 +631,11 @@ async function connect(body) {
   catch (e) { showErr($("connectErr"), e.message); }
 }
 $("connectKeys").onclick = () => connect({consumer_key: $("ck").value, consumer_secret: $("cs").value});
-$("connectSaved").onclick = () => connect({});
-$("newKeys").onclick = $("reconnect").onclick = async () => {
-  if (!confirm("Forget the saved Tumblr connection and set it up again?")) return;
-  try { S = await api("/api/forget_keys", {}); render(); } catch (e) { showErr($("connectErr"), e.message); }
+$("addAcct").onclick = () => connect({});
+$("forget").onclick = async () => {
+  if (!confirm("Forget your keys and every connected account, and set up from scratch?")) return;
+  try { S = await api("/api/forget_keys", {}); blogsKey = ""; render(); } catch (e) { showErr($("connectErr"), e.message); }
 };
-$("blog").onchange = async () => { S = await api("/api/blog", {blog: $("blog").value}); render(); };
 $("startMode").onchange = () => { $("laterBox").classList.toggle("hidden", $("startMode").value !== "later"); preview(); };
 for (const id of ["count", "every", "unit", "startAfter"]) $(id).oninput = preview;
 document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
@@ -569,19 +643,20 @@ document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
   setTimeout(() => b.textContent = "Copy", 1500);
 });
 $("go").onclick = async () => {
-  showErr($("formErr"), ""); $("go").disabled = true; $("go").textContent = "Checking your post…";
+  showErr($("formErr"), ""); $("go").disabled = true; $("go").textContent = "Checking the post…";
   try {
     S = await api("/api/start", {
       post_url: $("post").value, count: $("count").value, every: $("every").value, unit: $("unit").value,
       start_mode: $("startMode").value, start_after: $("startAfter").value,
-      tags: $("tags").value, comment: $("comment").value, blog: $("blog").value});
-    render();
+      tags: $("tags").value, comment: $("comment").value, targets: selectedTargets()});
   } catch (e) { showErr($("formErr"), e.message); }
-  $("go").textContent = "Go!"; $("go").disabled = !(S && S.connected);
+  $("go").textContent = "Go!"; render();
 };
 $("stop").onclick = async () => {
   if (confirm("Stop the remaining reblogs?")) { S = await api("/api/stop", {}); render(); }
 };
+const added = new URLSearchParams(location.search).get("added");
+if (added) { $("addedMsg").textContent = `✓ Added ${added}. To add another account, log out of Tumblr first (see below).`; $("addedMsg").classList.remove("hidden"); }
 if (location.search) history.replaceState(null, "", "/");
 refresh(); preview(); setInterval(refresh, 3000);
 </script>
@@ -618,7 +693,7 @@ def main():
     print("  KEEP THIS WINDOW OPEN while your reblogs are scheduled.")
     print("  Closing this window stops the bot.")
     print("=" * 60, flush=True)
-    threading.Thread(target=check_connection, daemon=True).start()
+    threading.Thread(target=check_accounts, daemon=True).start()
     if not no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(ADDRESS)).start()
     try:

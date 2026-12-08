@@ -205,15 +205,19 @@ def blogs_of(cfg):
 
 def reblog_loop(client, to_blog, post_id, reblog_key, count, interval, *,
                 comment=None, tags=None, start_delay=0, stop=None,
-                log=None, on_progress=None):
+                log=None, on_progress=None, targets=None):
     """Reblog `count` times, `interval` seconds apart. Returns how many succeeded.
 
+    targets: optional list of (client, blog) pairs that take turns posting;
+             without it every reblog goes from `client` to `to_blog`.
     stop: threading.Event that ends the loop early.
     on_progress(done, next_at): called after each step; next_at is a datetime or None.
     """
     stop = stop or threading.Event()
     log = log or (lambda m: None)
     on_progress = on_progress or (lambda d, n: None)
+    targets = list(targets or [(client, to_blog)])
+    many = len(targets) > 1
 
     if start_delay:
         nxt = datetime.now() + timedelta(seconds=start_delay)
@@ -221,22 +225,38 @@ def reblog_loop(client, to_blog, post_id, reblog_key, count, interval, *,
         log(f"First reblog at {nxt:%H:%M}")
         stop.wait(start_delay)
 
-    done = 0
+    done = turn = limited = 0
     while done < count and not stop.is_set():
         n = done + 1
+        who, blog = targets[turn % len(targets)]
+        by = f" by {blog}" if many else ""
         try:
-            resp = client.reblog(to_blog, post_id, reblog_key, comment, tags)
+            who.reblog(blog, post_id, reblog_key, comment, tags)
             done += 1
-            log(f"Reblog {n} of {count} posted ✓")
+            turn += 1
+            limited = 0
+            log(f"Reblog {n} of {count} posted{by} ✓")
         except TumblrError as e:
             if e.status == 429 or "limit" in str(e).lower():
+                limited += 1
+                if many and limited < len(targets):
+                    log(f"{blog} has hit Tumblr's limit ({e}); letting the next blog go instead.")
+                    turn += 1
+                    stop.wait(5)
+                    continue
+                limited = 0
                 wait = int(e.retry_after) if (e.retry_after or "").isdigit() else 3600
                 on_progress(done, datetime.now() + timedelta(seconds=wait))
                 log(f"Tumblr says slow down ({e}). Trying again in {human(wait)}.")
                 stop.wait(wait)
                 continue
-            if e.status in (401, 403):
-                raise TumblrError(e.status, f"Tumblr refused the reblog ({e}). Try reconnecting your account.")
+            if e.status in (400, 401, 403, 404):
+                if many:
+                    targets.remove((who, blog))
+                    log(f"Tumblr wouldn't let {blog} reblog ({e}). Leaving it out from now on.")
+                    if targets:
+                        continue
+                raise TumblrError(e.status, f"Tumblr refused the reblog{by} ({e}). Try reconnecting that account.")
             if e.status >= 500:
                 log(f"Tumblr hiccup ({e}); trying again in 1 minute.")
                 stop.wait(60)
